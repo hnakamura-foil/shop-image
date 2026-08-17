@@ -168,7 +168,7 @@ export function Dashboard() {
         <div className="mb-3 flex items-end justify-between gap-3">
           <div>
             <p className="text-[10px] uppercase tracking-[0.28em] text-gold-soft">
-              Body crop
+              Body cutout
             </p>
             <h1 className="font-serif text-2xl text-cream">Dashboard</h1>
           </div>
@@ -178,9 +178,9 @@ export function Dashboard() {
               onChange={(event) => setQuality(event.target.value as Quality)}
               className="rounded-xl border border-[var(--line)] bg-surface-2 px-3 py-2 text-sm text-cream outline-none focus:border-gold/50"
             >
-              <option value="low">Low</option>
+              <option value="low">Low · tight</option>
               <option value="medium">Medium</option>
-              <option value="high">High</option>
+              <option value="high">High · soft</option>
             </select>
             <button
               type="button"
@@ -204,10 +204,10 @@ export function Dashboard() {
           className="w-full resize-none rounded-xl border border-[var(--line)] bg-black/30 px-4 py-3 text-sm leading-6 text-cream outline-none focus:border-gold/50"
         />
         <p className="mt-2 text-xs leading-5 text-muted">
-          Crops the clothes rectangle (avoiding overlay text), scales it so one
-          side hits 1600, then asks the AI only to paint simple matching
-          backdrop strips in the two leftover margins. The body crop is not
-          rewritten.
+          Cuts out the person, clothes, and attached accessories with the
+          segmentation mask — not a photo rectangle. Overlay text panels are
+          dropped. The leftover area is filled with the photo&apos;s main
+          background color, then scaled to 1600.
         </p>
         {error && <p className="mt-2 text-sm text-red-300">{error}</p>}
       </section>

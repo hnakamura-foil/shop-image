@@ -2,19 +2,27 @@ import sharp from "sharp";
 import { ensureModels } from "./models";
 import { segmentHuman } from "./human-seg";
 import { detectTextRects } from "./ocr";
-import { generateMarginBackground } from "./openai";
 import { outputPath } from "./storage";
 import type { Quality } from "./cost";
 import {
-  largestBodyRect,
   largestComponentBBox,
   maskBBox,
   type Rect,
 } from "./geometry";
 
 const CANVAS = 1600;
-const DETECT_THRESHOLD = 170;
-const DETECT_FEATHER = 1;
+
+const THRESHOLD: Record<Quality, number> = {
+  low: 200,
+  medium: 170,
+  high: 140,
+};
+
+const FEATHER: Record<Quality, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+};
 
 type Rgb = { r: number; g: number; b: number };
 
@@ -50,6 +58,160 @@ function softenMask(
   return out;
 }
 
+function closeMask(
+  mask: Buffer,
+  width: number,
+  height: number,
+  radius: number,
+) {
+  if (radius <= 0) return mask;
+  const dilate = Buffer.alloc(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (mask[y * width + x] < 128) continue;
+      const y0 = Math.max(0, y - radius);
+      const y1 = Math.min(height - 1, y + radius);
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      for (let yy = y0; yy <= y1; yy++) {
+        dilate.fill(255, yy * width + x0, yy * width + x1 + 1);
+      }
+    }
+  }
+  const out = Buffer.alloc(width * height, 255);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (dilate[y * width + x] >= 128) continue;
+      const y0 = Math.max(0, y - radius);
+      const y1 = Math.min(height - 1, y + radius);
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      for (let yy = y0; yy <= y1; yy++) {
+        out.fill(0, yy * width + x0, yy * width + x1 + 1);
+      }
+    }
+  }
+  return out;
+}
+
+function keepLargestComponent(
+  mask: Buffer,
+  width: number,
+  height: number,
+  threshold: number,
+) {
+  const box = largestComponentBBox(mask, width, height, threshold);
+  if (!box) return mask;
+  const out = Buffer.alloc(width * height);
+  const seen = Buffer.alloc(width * height);
+  const qx = new Int32Array(width * height);
+  const qy = new Int32Array(width * height);
+  let best = 0;
+  let bestX = box.x;
+  let bestY = box.y;
+
+  for (let y = box.y; y < box.y + box.h; y++) {
+    for (let x = box.x; x < box.x + box.w; x++) {
+      const start = y * width + x;
+      if (mask[start] < threshold || seen[start]) continue;
+      let head = 0;
+      let tail = 0;
+      qx[0] = x;
+      qy[0] = y;
+      tail = 1;
+      seen[start] = 1;
+      let count = 0;
+      let seedX = x;
+      let seedY = y;
+      while (head < tail) {
+        const cx = qx[head];
+        const cy = qy[head];
+        head += 1;
+        count += 1;
+        const nbs = [
+          [cx - 1, cy],
+          [cx + 1, cy],
+          [cx, cy - 1],
+          [cx, cy + 1],
+        ];
+        for (const [nx, ny] of nbs) {
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+          const ni = ny * width + nx;
+          if (seen[ni] || mask[ni] < threshold) continue;
+          seen[ni] = 1;
+          qx[tail] = nx;
+          qy[tail] = ny;
+          tail += 1;
+        }
+      }
+      if (count > best) {
+        best = count;
+        bestX = seedX;
+        bestY = seedY;
+      }
+    }
+  }
+
+  seen.fill(0);
+  let head = 0;
+  let tail = 0;
+  qx[0] = bestX;
+  qy[0] = bestY;
+  tail = 1;
+  seen[bestY * width + bestX] = 1;
+  while (head < tail) {
+    const cx = qx[head];
+    const cy = qy[head];
+    head += 1;
+    out[cy * width + cx] = mask[cy * width + cx];
+    const nbs = [
+      [cx - 1, cy],
+      [cx + 1, cy],
+      [cx, cy - 1],
+      [cx, cy + 1],
+    ];
+    for (const [nx, ny] of nbs) {
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+      const ni = ny * width + nx;
+      if (seen[ni] || mask[ni] < threshold) continue;
+      seen[ni] = 1;
+      qx[tail] = nx;
+      qy[tail] = ny;
+      tail += 1;
+    }
+  }
+  return out;
+}
+
+function punchNonBodyText(
+  mask: Buffer,
+  width: number,
+  height: number,
+  threshold: number,
+  texts: Rect[],
+) {
+  const out = Buffer.from(mask);
+  for (const text of texts) {
+    const x0 = Math.max(0, text.x);
+    const y0 = Math.max(0, text.y);
+    const x1 = Math.min(width, text.x + text.w);
+    const y1 = Math.min(height, text.y + text.h);
+    let body = 0;
+    let total = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        total += 1;
+        if (out[y * width + x] >= threshold) body += 1;
+      }
+    }
+    if (total === 0 || body / total >= 0.18) continue;
+    for (let y = y0; y < y1; y++) {
+      out.fill(0, y * width + x0, y * width + x1);
+    }
+  }
+  return out;
+}
+
 function countForeground(mask: Buffer, threshold: number) {
   let n = 0;
   for (const v of mask) if (v >= threshold) n++;
@@ -59,7 +221,7 @@ function countForeground(mask: Buffer, threshold: number) {
 function medianRgb(samples: [number, number, number][]): Rgb {
   const mid = (values: number[]) => {
     const sorted = values.slice().sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)] ?? 245;
+    return sorted[Math.floor(sorted.length / 2)] ?? 236;
   };
   return {
     r: mid(samples.map((s) => s[0])),
@@ -68,56 +230,83 @@ function medianRgb(samples: [number, number, number][]): Rgb {
   };
 }
 
-function sampleNearbyColor(
+function sampleMainBackground(
   image: Buffer,
   mask: Buffer,
   width: number,
   height: number,
   channels: number,
-  threshold: number,
-  body: Rect,
 ): Rgb {
   const samples: [number, number, number][] = [];
-  const x0 = Math.max(0, body.x - 24);
-  const y0 = Math.max(0, body.y - 24);
-  const x1 = Math.min(width, body.x + body.w + 24);
-  const y1 = Math.min(height, body.y + body.h + 24);
+  const bandY = Math.max(2, Math.floor(height * 0.07));
+  const bandX = Math.max(2, Math.floor(width * 0.05));
 
-  for (let y = y0; y < y1; y++) {
-    for (let x = x0; x < x1; x++) {
-      const i = y * width + x;
-      if (mask[i] >= threshold) continue;
-      let nearBody = false;
-      for (let dy = -6; dy <= 6 && !nearBody; dy++) {
-        for (let dx = -6; dx <= 6; dx++) {
-          const nx = x + dx;
-          const ny = y + dy;
-          if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-          if (mask[ny * width + nx] >= threshold) {
-            nearBody = true;
-            break;
-          }
-        }
-      }
-      if (!nearBody) continue;
-      const o = i * channels;
-      samples.push([image[o], image[o + 1], image[o + 2]]);
-      if (samples.length > 6000) break;
-    }
-    if (samples.length > 6000) break;
+  const push = (x: number, y: number) => {
+    const i = y * width + x;
+    if (mask[i] >= 96) return;
+    const o = i * channels;
+    samples.push([image[o], image[o + 1], image[o + 2]]);
+  };
+
+  for (let y = 0; y < bandY; y++) {
+    for (let x = 0; x < width; x++) push(x, y);
+  }
+  for (let y = height - bandY; y < height; y++) {
+    for (let x = 0; x < width; x++) push(x, y);
+  }
+  for (let y = bandY; y < height - bandY; y++) {
+    for (let x = 0; x < bandX; x++) push(x, y);
+    for (let x = width - bandX; x < width; x++) push(x, y);
   }
 
-  if (samples.length < 12) {
-    for (let i = 0; i < width * height; i += 5) {
-      if (mask[i] >= threshold) continue;
-      const o = i * channels;
+  if (samples.length < 8) {
+    for (const [x, y] of [
+      [0, 0],
+      [width - 1, 0],
+      [0, height - 1],
+      [width - 1, height - 1],
+    ] as const) {
+      const o = (y * width + x) * channels;
       samples.push([image[o], image[o + 1], image[o + 2]]);
-      if (samples.length > 4000) break;
     }
   }
-
-  if (samples.length === 0) return { r: 236, g: 236, b: 236 };
   return medianRgb(samples);
+}
+
+function compositeBodyOnBackground(options: {
+  image: Buffer;
+  mask: Buffer;
+  width: number;
+  height: number;
+  channels: number;
+  threshold: number;
+  bg: Rgb;
+}) {
+  const { image, mask, width, height, channels, threshold, bg } = options;
+  const out = Buffer.alloc(width * height * channels);
+  for (let i = 0; i < width * height; i++) {
+    const o = i * channels;
+    const keep = mask[i];
+    if (keep >= threshold) {
+      out[o] = image[o];
+      out[o + 1] = image[o + 1];
+      out[o + 2] = image[o + 2];
+      if (channels === 4) out[o + 3] = 255;
+      continue;
+    }
+    if (keep > threshold - 40) {
+      const t = (keep - (threshold - 40)) / 40;
+      out[o] = Math.round(image[o] * t + bg.r * (1 - t));
+      out[o + 1] = Math.round(image[o + 1] * t + bg.g * (1 - t));
+      out[o + 2] = Math.round(image[o + 2] * t + bg.b * (1 - t));
+    } else {
+      out[o] = bg.r;
+      out[o + 1] = bg.g;
+      out[o + 2] = bg.b;
+    }
+    if (channels === 4) out[o + 3] = 255;
+  }
+  return out;
 }
 
 function cropRaw(
@@ -193,11 +382,8 @@ async function resizeRaw(
   for (let i = 0; i < destW * destH; i++) {
     const s = i * from;
     const d = i * channels;
-    if (channels === 1) {
-      out[d] = buf[s] ?? 0;
-      continue;
-    }
     out[d] = buf[s] ?? 0;
+    if (channels === 1) continue;
     out[d + 1] = buf[s + Math.min(1, from - 1)] ?? 0;
     out[d + 2] = buf[s + Math.min(2, from - 1)] ?? 0;
     if (channels === 4) out[d + 3] = 255;
@@ -222,249 +408,6 @@ function fillCanvas(
   return out;
 }
 
-function fillRect(
-  dest: Buffer,
-  destW: number,
-  destH: number,
-  channels: number,
-  rect: Rect,
-  color: Rgb,
-) {
-  const x0 = Math.max(0, rect.x);
-  const y0 = Math.max(0, rect.y);
-  const x1 = Math.min(destW, rect.x + rect.w);
-  const y1 = Math.min(destH, rect.y + rect.h);
-  for (let y = y0; y < y1; y++) {
-    for (let x = x0; x < x1; x++) {
-      const o = (y * destW + x) * channels;
-      dest[o] = color.r;
-      dest[o + 1] = color.g;
-      dest[o + 2] = color.b;
-      if (channels === 4) dest[o + 3] = 255;
-    }
-  }
-}
-
-function copySeam(
-  dest: Buffer,
-  destW: number,
-  destH: number,
-  channels: number,
-  src: Buffer,
-  srcW: number,
-  srcH: number,
-  srcX: number,
-  srcY: number,
-  destX: number,
-  destY: number,
-  copyW: number,
-  copyH: number,
-) {
-  for (let y = 0; y < copyH; y++) {
-    const sy = Math.max(0, Math.min(srcH - 1, srcY + y));
-    const dy = destY + y;
-    if (dy < 0 || dy >= destH) continue;
-    for (let x = 0; x < copyW; x++) {
-      const sx = Math.max(0, Math.min(srcW - 1, srcX + x));
-      const dx = destX + x;
-      if (dx < 0 || dx >= destW) continue;
-      src.copy(
-        dest,
-        (dy * destW + dx) * channels,
-        (sy * srcW + sx) * channels,
-        (sy * srcW + sx) * channels + channels,
-      );
-    }
-  }
-}
-
-function marginRects(body: Rect): Rect[] {
-  const { x, y, w, h } = body;
-  const out: Rect[] = [];
-  if (h >= w) {
-    if (x >= 2) out.push({ x: 0, y: 0, w: x, h: CANVAS });
-    const right = CANVAS - (x + w);
-    if (right >= 2) out.push({ x: x + w, y: 0, w: right, h: CANVAS });
-    return out;
-  }
-  if (y >= 2) out.push({ x: 0, y: 0, w: CANVAS, h: y });
-  const bottom = CANVAS - (y + h);
-  if (bottom >= 2) out.push({ x: 0, y: y + h, w: CANVAS, h: bottom });
-  return out;
-}
-
-function paintSimpleMargin(
-  dest: Buffer,
-  destW: number,
-  destH: number,
-  channels: number,
-  margin: Rect,
-  body: Rect,
-  bodyPixels: Buffer,
-  nearby: Rgb,
-) {
-  fillRect(dest, destW, destH, channels, margin, nearby);
-  const seam = 6;
-  if (margin.w < margin.h) {
-    if (margin.x < body.x) {
-      copySeam(
-        dest,
-        destW,
-        destH,
-        channels,
-        bodyPixels,
-        body.w,
-        body.h,
-        0,
-        0,
-        margin.x + margin.w - seam,
-        body.y,
-        seam,
-        body.h,
-      );
-    } else {
-      copySeam(
-        dest,
-        destW,
-        destH,
-        channels,
-        bodyPixels,
-        body.w,
-        body.h,
-        body.w - seam,
-        0,
-        margin.x,
-        body.y,
-        seam,
-        body.h,
-      );
-    }
-    return;
-  }
-  if (margin.y < body.y) {
-    copySeam(
-      dest,
-      destW,
-      destH,
-      channels,
-      bodyPixels,
-      body.w,
-      body.h,
-      0,
-      0,
-      body.x,
-      margin.y + margin.h - seam,
-      body.w,
-      seam,
-    );
-  } else {
-    copySeam(
-      dest,
-      destW,
-      destH,
-      channels,
-      bodyPixels,
-      body.w,
-      body.h,
-      0,
-      body.h - seam,
-      body.x,
-      margin.y,
-      body.w,
-      seam,
-    );
-  }
-}
-
-async function rawToPng(
-  data: Buffer,
-  width: number,
-  height: number,
-  channels: number,
-) {
-  const minEdge = 256;
-  const scale = Math.max(1, minEdge / Math.min(width, height));
-  return sharp(data, {
-    raw: { width, height, channels: channels as 3 | 4 },
-  })
-    .resize(Math.round(width * scale), Math.round(height * scale), {
-      fit: "fill",
-    })
-    .png()
-    .toBuffer();
-}
-
-async function pngToRaw(
-  png: Buffer,
-  width: number,
-  height: number,
-  channels: number,
-) {
-  const raw = await sharp(png)
-    .resize(width, height, { fit: "fill" })
-    .ensureAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-  const buf = Buffer.from(raw.data);
-  const from = raw.info.channels;
-  if (from === channels) return buf;
-  const out = Buffer.alloc(width * height * channels);
-  for (let i = 0; i < width * height; i++) {
-    const s = i * from;
-    const d = i * channels;
-    out[d] = buf[s] ?? 0;
-    out[d + 1] = buf[s + Math.min(1, from - 1)] ?? 0;
-    out[d + 2] = buf[s + Math.min(2, from - 1)] ?? 0;
-    if (channels === 4) out[d + 3] = 255;
-  }
-  return out;
-}
-
-function restoreRect(
-  dest: Buffer,
-  snapshot: Buffer,
-  destW: number,
-  channels: number,
-  rect: Rect,
-) {
-  for (let y = 0; y < rect.h; y++) {
-    const dy = rect.y + y;
-    for (let x = 0; x < rect.w; x++) {
-      const dx = rect.x + x;
-      const o = (dy * destW + dx) * channels;
-      snapshot.copy(dest, o, o, o + channels);
-    }
-  }
-}
-
-function paintRect(
-  dest: Buffer,
-  destW: number,
-  destH: number,
-  channels: number,
-  src: Buffer,
-  srcW: number,
-  srcH: number,
-  rect: Rect,
-) {
-  for (let y = 0; y < rect.h; y++) {
-    const dy = rect.y + y;
-    if (dy < 0 || dy >= destH) continue;
-    for (let x = 0; x < rect.w; x++) {
-      const dx = rect.x + x;
-      if (dx < 0 || dx >= destW) continue;
-      const sx = Math.min(srcW - 1, x);
-      const sy = Math.min(srcH - 1, y);
-      src.copy(
-        dest,
-        (dy * destW + dx) * channels,
-        (sy * srcW + sx) * channels,
-        (sy * srcW + sx) * channels + channels,
-      );
-    }
-  }
-}
-
 export async function extractBodyLocal(options: {
   sourceAbsPath: string;
   destAbsPath: string;
@@ -475,29 +418,17 @@ export async function extractBodyLocal(options: {
   const { data: workData, info } = await normalizeSource(options.sourceAbsPath);
   const data = Buffer.from(workData);
   const { width, height, channels } = info;
+  const threshold = THRESHOLD[options.quality] ?? THRESHOLD.medium;
+  const feather = FEATHER[options.quality] ?? FEATHER.medium;
 
-  const rawMask = await segmentHuman({
+  let mask = await segmentHuman({
     image: data,
     width,
     height,
     channels,
   });
-  const mask = softenMask(rawMask, width, height, DETECT_FEATHER);
-  const foreground = countForeground(mask, DETECT_THRESHOLD);
-  if (foreground < width * height * 0.005) {
-    throw new Error(
-      "No person or clothing detected. Use a photo with a visible body.",
-    );
-  }
-
-  const bodyBox =
-    largestComponentBBox(mask, width, height, DETECT_THRESHOLD) ??
-    maskBBox(mask, width, height, DETECT_THRESHOLD);
-  if (!bodyBox) {
-    throw new Error(
-      "No person or clothing detected. Use a photo with a visible body.",
-    );
-  }
+  mask = softenMask(mask, width, height, feather);
+  mask = closeMask(mask, width, height, 2);
 
   const texts = await detectTextRects({
     image: data,
@@ -505,87 +436,60 @@ export async function extractBodyLocal(options: {
     height,
     channels,
   });
+  mask = punchNonBodyText(mask, width, height, threshold, texts);
+  mask = keepLargestComponent(mask, width, height, threshold);
 
-  const mainRect = largestBodyRect({
-    body: bodyBox,
-    mask,
-    texts,
-    width,
-    height,
-    threshold: DETECT_THRESHOLD,
-  });
+  const foreground = countForeground(mask, threshold);
+  if (foreground < width * height * 0.005) {
+    throw new Error(
+      "No person or clothing detected. Use a photo with a visible body.",
+    );
+  }
 
-  const nearby = sampleNearbyColor(
-    data,
+  const bodyBox = maskBBox(mask, width, height, threshold);
+  if (!bodyBox) {
+    throw new Error(
+      "No person or clothing detected. Use a photo with a visible body.",
+    );
+  }
+
+  const bg = sampleMainBackground(data, mask, width, height, channels);
+  const cutout = compositeBodyOnBackground({
+    image: data,
     mask,
     width,
     height,
     channels,
-    DETECT_THRESHOLD,
-    mainRect,
-  );
+    threshold,
+    bg,
+  });
 
-  const bodyCrop = cropRaw(data, width, height, channels, mainRect);
-  const scale = CANVAS / Math.max(mainRect.w, mainRect.h);
-  const bodyW = Math.max(1, Math.min(CANVAS, Math.round(mainRect.w * scale)));
-  const bodyH = Math.max(1, Math.min(CANVAS, Math.round(mainRect.h * scale)));
+  const pad = 8;
+  const cropRect: Rect = {
+    x: Math.max(0, bodyBox.x - pad),
+    y: Math.max(0, bodyBox.y - pad),
+    w: Math.min(width - Math.max(0, bodyBox.x - pad), bodyBox.w + pad * 2),
+    h: Math.min(height - Math.max(0, bodyBox.y - pad), bodyBox.h + pad * 2),
+  };
+
+  const bodyCrop = cropRaw(cutout, width, height, channels, cropRect);
+  const scale = CANVAS / Math.max(cropRect.w, cropRect.h);
+  const bodyW = Math.max(1, Math.min(CANVAS, Math.round(cropRect.w * scale)));
+  const bodyH = Math.max(1, Math.min(CANVAS, Math.round(cropRect.h * scale)));
   const ox = Math.floor((CANVAS - bodyW) / 2);
   const oy = Math.floor((CANVAS - bodyH) / 2);
 
-  const scaledBody = await resizeRaw(
+  const scaled = await resizeRaw(
     bodyCrop,
-    mainRect.w,
-    mainRect.h,
+    cropRect.w,
+    cropRect.h,
     channels,
     bodyW,
     bodyH,
   );
 
-  const canvas = fillCanvas(CANVAS, CANVAS, channels, nearby);
-  paintRaw(canvas, CANVAS, CANVAS, channels, scaledBody, bodyW, bodyH, ox, oy);
-  const bodyOnCanvas: Rect = { x: ox, y: oy, w: bodyW, h: bodyH };
-  const bodySnapshot = Buffer.from(canvas);
-
-  const bodyPng = await rawToPng(scaledBody, bodyW, bodyH, channels);
-  const margins = marginRects(bodyOnCanvas);
-  let costUsd = 0;
-  const usages: unknown[] = [];
-
-  for (const margin of margins) {
-    const simple = Buffer.alloc(CANVAS * CANVAS * channels);
-    paintSimpleMargin(
-      simple,
-      CANVAS,
-      CANVAS,
-      channels,
-      margin,
-      bodyOnCanvas,
-      scaledBody,
-      nearby,
-    );
-    const strip = cropRaw(simple, CANVAS, CANVAS, channels, margin);
-    const result = await generateMarginBackground({
-      simpleStripPng: await rawToPng(strip, margin.w, margin.h, channels),
-      bodyPng,
-      prompt: options.prompt ?? "",
-      quality: options.quality,
-    });
-    costUsd += result.costUsd;
-    usages.push(result.usage);
-
-    const painted = await pngToRaw(result.png, margin.w, margin.h, channels);
-    paintRect(
-      canvas,
-      CANVAS,
-      CANVAS,
-      channels,
-      painted,
-      margin.w,
-      margin.h,
-      margin,
-    );
-    restoreRect(canvas, bodySnapshot, CANVAS, channels, bodyOnCanvas);
-  }
+  const canvas = fillCanvas(CANVAS, CANVAS, channels, bg);
+  paintRaw(canvas, CANVAS, CANVAS, channels, scaled, bodyW, bodyH, ox, oy);
 
   await sharp(canvas, {
     raw: { width: CANVAS, height: CANVAS, channels: channels as 3 | 4 },
@@ -594,18 +498,15 @@ export async function extractBodyLocal(options: {
     .toFile(options.destAbsPath);
 
   return {
-    costUsd,
+    costUsd: 0,
     usage: {
-      method: "body-crop-ai-margin-bg",
+      method: "body-cutout-main-bg",
       canvas: CANVAS,
       foregroundPixels: foreground,
-      mainRect,
-      bodyOnCanvas,
-      scale,
-      nearbyColor: nearby,
-      margins: margins.length,
-      openaiCalls: usages.length,
-      openai: usages,
+      bodyBox,
+      cropRect,
+      bodyOnCanvas: { x: ox, y: oy, w: bodyW, h: bodyH },
+      backgroundColor: bg,
       quality: options.quality,
     },
   };
