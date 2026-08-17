@@ -32,6 +32,19 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
+
+# local image storage and sqlite
+/data/uploads/*
+/data/outputs/*
+/data/tessdata
+/data/models
+!/data/uploads/.gitkeep
+!/data/outputs/.gitkeep
+/prisma/*.db
+/prisma/*.db-journal
+/prisma/*.db-wal
+/prisma/*.db-shm
 
 # vercel
 .vercel

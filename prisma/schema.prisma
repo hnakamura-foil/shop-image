@@ -1,0 +1,44 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Image {
+  id           String    @id @default(cuid())
+  originalName String
+  mimeType     String
+  sizeBytes    Int
+  path         String
+  createdAt    DateTime  @default(now())
+  jobItems     JobItem[]
+}
+
+model Job {
+  id             String    @id @default(cuid())
+  prompt         String
+  quality        String    @default("low")
+  status         String    @default("pending")
+  processedCount Int       @default(0)
+  totalCostUsd   Float     @default(0)
+  createdAt      DateTime  @default(now())
+  completedAt    DateTime?
+  items          JobItem[]
+}
+
+model JobItem {
+  id            String   @id @default(cuid())
+  jobId         String
+  job           Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  sourceImageId String
+  sourceImage   Image    @relation(fields: [sourceImageId], references: [id], onDelete: Restrict)
+  resultPath    String?
+  status        String   @default("pending")
+  costUsd       Float    @default(0)
+  error         String?
+  usageJson     String?
+  createdAt     DateTime @default(now())
+}

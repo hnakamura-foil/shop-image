@@ -1,36 +1,70 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Ted Boss
 
-## Getting Started
+Local image studio for uploading photos and extracting the person/clothing. The default prompt is **Extract body with clothes on clean background**. Results, history, and spend are stored on your machine.
 
-First, run the development server:
+## Stack
+
+- Next.js App Router
+- SQLite via Prisma
+- Local OCR (Tesseract) + background fill — the photo is not regenerated
+- Human segmentation — keeps body and clothing, removes text bars and decorations
+
+## Setup
+
+1. Copy environment values (already created as `.env.example`):
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+copy .env.example .env
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+2. Put your key in `.env`:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```
+DATABASE_URL="file:./dev.db"
+OPENAI_API_KEY=sk-...
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+3. Install, migrate, and run:
 
-## Learn More
+```bash
+npm install
+npx prisma migrate dev
+npm run dev
+```
 
-To learn more about Next.js, take a look at the following resources:
+Open [http://localhost:3000](http://localhost:3000).
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Access from other computers (public IP)
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+This machine’s address is **65.109.30.73**. The production server binds to all interfaces on port **3000**.
 
-## Deploy on Vercel
+From another computer, open:
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+**http://65.109.30.73:3000**
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+On this server, start it with:
+
+```bash
+npm.cmd run build
+npm.cmd start
+```
+
+or double-click `start-public.cmd`.
+
+Windows must allow inbound TCP 3000. Node.js already has a Public firewall allow rule on this machine. If a remote browser still cannot connect, run `scripts\open-firewall.ps1` as Administrator.
+
+If you use Hetzner Robot / Cloud Firewall, also allow inbound **TCP 3000** there. The app has no login, so anyone who can reach that URL can upload and spend OpenAI credit.
+
+## Using the studio
+
+- **Upload** — drag and drop PNG, JPEG, or WebP (20MB max each)
+- **Dashboard** — edit the prompt, select sources (click, select all, or drop more files), press **Start**
+- Results appear on the right. Download one file, selected files, or all as a zip
+- The top bar shows lifetime handled image count and USD cost
+- **History** — reopen past jobs and download again
+
+Quality defaults to **normal coverage**. Wider coverage catches letter shadows; tighter coverage changes fewer pixels.
+
+Processing is **local**: a human-segmentation model finds the person and clothing, then everything else is replaced with the image's main background color. Text bars, borders, and decorations are removed. Click a generated image to open it in a modal.
+
+Uploads live in `data/uploads`, results in `data/outputs`, and metadata in `prisma/dev.db`.
